@@ -4,5 +4,6 @@ RUN pip3 install -U "yt-dlp[default]" llmf --break-system-packages
 WORKDIR /app
 COPY package*.json ./
 RUN npm install
+RUN npm install @discordjs/opus
 COPY . .
 CMD ["node", "bot.js"]
