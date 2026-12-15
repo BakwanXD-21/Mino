@@ -201,28 +201,20 @@ function explainError(text) {
 // ─────────────────────────────────────────────────────────────
 // YOUTUBE: @distube/ytdl-core, JavaScript murni, tanpa yt-dlp
 // ─────────────────────────────────────────────────────────────
-// Versi ytdl-core berbeda-beda bentuk export-nya (langsung, atau lewat .default). Cari yang punya getInfo.
-let ytdl = null;
+// @distube/ytdl-core v5 memakai instance Ytdl (API v4 getInfo statis sudah berubah).
+let ytClient = null;
+let YtdlQuality = null;
 try {
   const mod = require('@distube/ytdl-core');
-  ytdl = [mod, mod?.default].find((m) => m && typeof m.getInfo === 'function') || null;
-  if (!ytdl) console.error('[ytdl] getInfo tidak ditemukan. Export:', Object.keys(mod || {}).join(', '));
-} catch (e) { console.error('[ytdl] gagal dimuat:', e.message); }
+  const Ytdl = mod.Ytdl || mod.default?.Ytdl;
+  YtdlQuality = mod.Quality || mod.default?.Quality;
+  if (typeof Ytdl === 'function') ytClient = new Ytdl();
+  else console.error('[ytdl] API Ytdl tidak ditemukan pada package yang terpasang.');
+} catch (e) {
+  console.error('[ytdl] gagal dimuat:', e.message);
+}
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
-
-// Pilih format audio sendiri bila chooseFormat tidak tersedia di versi ini
-function pickAudioFormat(info) {
-  if (typeof ytdl.chooseFormat === 'function') {
-    try {
-      const f = ytdl.chooseFormat(info.formats, { quality: 'highestaudio', filter: 'audioonly' });
-      if (f?.url) return f;
-    } catch {}
-  }
-  const audio = (info.formats || []).filter((f) => f.url && /audio\//.test(f.mimeType || '') && !f.hasVideo);
-  audio.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0));
-  return audio[0] || null;
-}
 
 function ytHeaders() {
   const headers = { 'user-agent': BROWSER_UA, 'accept-language': 'en-US,en;q=0.9' };
@@ -255,26 +247,25 @@ async function ytSearch(query, limit) {
   });
 }
 
-// Ambil URL audio langsung (tanpa mengunduh). ffmpeg membaca URL ini sendiri.
+// Resolve YouTube memakai API v5. Audio diberikan sebagai Readable stream ke FFmpeg.
 async function resolveAudioUrl(videoId) {
-  if (!ytdl) throw new Error('@distube/ytdl-core belum terpasang.');
+  if (!ytClient) throw new Error('@distube/ytdl-core v5 belum terpasang atau API Ytdl tidak tersedia.');
   const info = await withTimeout(
-    ytdl.getInfo(`https://www.youtube.com/watch?v=${videoId}`, { requestOptions: { headers: ytHeaders() } }),
+    ytClient.getInfo(`https://www.youtube.com/watch?v=${videoId}`),
     RESOLVE_TIMEOUT, 'info',
   );
-
   const title = info.videoDetails?.title || '';
-  const hls = info.player_response?.streamingData?.hlsManifestUrl;
-  if (info.videoDetails?.isLiveContent && hls) {
-    return { url: hls, mime: '', ua: BROWSER_UA, title };
+  const quality = YtdlQuality?.HighestAudio || 'highestaudio';
+  const stream = ytClient.download(info, {
+    quality,
+    filter: { hasAudio: true, hasVideo: false },
+  });
+  if (!stream || typeof stream.pipe !== 'function') {
+    throw new Error('YouTube tidak mengembalikan stream audio yang valid.');
   }
-
-  const fmt = pickAudioFormat(info);
-  if (!fmt?.url) throw new Error('Tidak ada format audio untuk video ini.');
-  return { url: fmt.url, mime: fmt.mimeType || '', ua: BROWSER_UA, title };
+  return { stream, mime: '', ua: null, title };
 }
 
-// ─────────────────────────────────────────────────────────────
 // PREFLIGHT
 // ─────────────────────────────────────────────────────────────
 async function preflight() {
@@ -298,8 +289,8 @@ async function preflight() {
   if (whichSync(LLMF)) good('llmf ditemukan');
   else warn('llmf tidak ada di PATH. /minoai tidak akan berfungsi.');
 
-  if (ytdl) good('@distube/ytdl-core siap (untuk /play, /p247, dan stasiun YouTube)');
-  else warn('@distube/ytdl-core tidak terpasang. Pemutaran sumber YouTube tidak akan berfungsi.');
+  if (ytClient) good('@distube/ytdl-core v5 siap (untuk /play, /p247, dan stasiun YouTube)');
+  else warn('@distube/ytdl-core v5 tidak siap. Pemutaran sumber YouTube tidak akan berfungsi.');
 
   for (const [key, st] of Object.entries(STATIONS)) {
     const n = stationUrls(key).length;
@@ -676,20 +667,23 @@ function startStream(g, track, src) {
   g.run = run;
   g.current = track;
 
-  // Audio YouTube sudah Opus: cukup di-remux tanpa encode ulang. Stream radio di-encode ke Opus.
-  const copy = /opus/i.test(src.mime || '');
+  // Semua sumber dinormalisasi FFmpeg menjadi Ogg/Opus untuk Discord.
   const args = [
     '-hide_banner', '-loglevel', 'error', '-threads', '1',
     '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
     '-probesize', '32k', '-analyzeduration', '0',
   ];
   if (src.ua) args.push('-user_agent', src.ua);
-  args.push('-i', src.url, '-vn');
-  if (copy) args.push('-c:a', 'copy');
-  else args.push('-c:a', 'libopus', '-b:a', '96k', '-application', 'audio', '-ar', '48000', '-ac', '2');
+  args.push('-i', src.stream ? 'pipe:0' : src.url, '-vn');
+  args.push('-c:a', 'libopus', '-b:a', '96k', '-application', 'audio', '-ar', '48000', '-ac', '2');
   args.push('-f', 'ogg', '-flush_packets', '1', 'pipe:1');
 
-  const ff = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const ff = spawn(FFMPEG, args, { stdio: [src.stream ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+  if (src.stream) {
+    src.stream.on('error', (e) => { run.err += `\\nYouTube stream error: ${e.message}`; });
+    src.stream.pipe(ff.stdin);
+    ff.stdin.on('error', () => {});
+  }
 
   // Penanda audio pertama dan waktu data terakhir (untuk mendeteksi stream macet)
   const tap = new Transform({
