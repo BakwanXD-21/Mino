@@ -1,6 +1,6 @@
 {
   "name": "mino",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "MinoBot - lofi radio (ffmpeg), bot AFK, dan Mino AI via llmf",
   "main": "bot.js",
   "private": true,
@@ -15,6 +15,6 @@
     "@snazzah/davey": "^0.1.6",
     "discord.js": "^14.19.0",
     "libsodium-wrappers": "^0.7.13",
-    "@distube/ytdl-core": "^4.14.4"
+    "@distube/ytdl-core": "^5.2.3"
   }
 }
