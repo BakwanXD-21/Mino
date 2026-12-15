@@ -670,9 +670,13 @@ function startStream(g, track, src) {
   // Semua sumber dinormalisasi FFmpeg menjadi Ogg/Opus untuk Discord.
   const args = [
     '-hide_banner', '-loglevel', 'error', '-threads', '1',
-    '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
     '-probesize', '32k', '-analyzeduration', '0',
   ];
+  // Opsi reconnect hanya berlaku untuk input URL/protokol HTTP.
+  // Jangan kirim opsi ini ke pipe:0 (input stream YouTube).
+  if (!src.stream) {
+    args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+  }
   if (src.ua) args.push('-user_agent', src.ua);
   args.push('-i', src.stream ? 'pipe:0' : src.url, '-vn');
   args.push('-c:a', 'libopus', '-b:a', '96k', '-application', 'audio', '-ar', '48000', '-ac', '2');
