@@ -1,0 +1,7 @@
+# Stasiun: Lofi Radio (Default)
+# Sumber YouTube Lo-Fi umum atau URL stream audio langsung, sekitar 1 jam per video.
+https://www.youtube.com/watch?v=C5ZQp95hSFQ
+https://www.youtube.com/watch?v=445e2R6WJWs
+https://www.youtube.com/watch?v=S_bON2ei8iA
+https://www.youtube.com/watch?v=x7skkm2VsqU
+https://www.youtube.com/watch?v=M8J9zHyyUYc

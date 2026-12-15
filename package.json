@@ -1,7 +1,7 @@
 {
   "name": "mino",
-  "version": "3.1.0",
-  "description": "MinoBot - lofi/24-7 dan Mino AI via llmf, dengan kagebunshin (bot clone) per voice",
+  "version": "4.0.0",
+  "description": "MinoBot - lofi radio (ffmpeg), bot AFK, dan Mino AI via llmf",
   "main": "bot.js",
   "private": true,
   "engines": {
@@ -15,6 +15,6 @@
     "@snazzah/davey": "^0.1.6",
     "discord.js": "^14.19.0",
     "libsodium-wrappers": "^0.7.13",
-    "@distube/ytdl-core": "latest"
+    "@distube/ytdl-core": "^4.14.4"
   }
 }
