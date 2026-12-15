@@ -4,10 +4,10 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
+const { Transform } = require('stream');
 const {
   Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder,
-  EmbedBuilder, ActivityType, ActionRowBuilder, ButtonBuilder, ButtonStyle,
-  MessageFlags, PermissionFlagsBits,
+  EmbedBuilder, ActivityType, MessageFlags, PermissionFlagsBits,
 } = require('discord.js');
 const {
   joinVoiceChannel, createAudioPlayer, createAudioResource, entersState,
@@ -15,23 +15,32 @@ const {
   generateDependencyReport,
 } = require('@discordjs/voice');
 
+// Jalur cadangan berbasis JavaScript (tanpa Python). Opsional: bot tetap jalan tanpa paket ini.
+let ytdlCore = null;
+try { ytdlCore = require('@distube/ytdl-core'); } catch {}
+
 // ─────────────────────────────────────────────────────────────
 // KONSTANTA
 // ─────────────────────────────────────────────────────────────
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const STATE_PATH = path.join(DATA_DIR, 'state.json');   // ingat channel & mode agar bangkit setelah restart
 const YTDLP = 'yt-dlp';
 const FFMPEG = 'ffmpeg';
 const LLMF = 'llmf';
 
-const IDLE_LEAVE_MS = 5 * 60_000;       // keluar voice jika tidak ada aktivitas
-const FIRST_AUDIO_TIMEOUT = 45_000;     // batas tunggu audio pertama
-const YT_CMD_TIMEOUT = 40_000;          // batas waktu pencarian yt-dlp
-const VOICE_READY_TIMEOUT = 30_000;
+const RESOLVE_TIMEOUT = 25_000;       // batas ambil URL audio
+const FIRST_AUDIO_TIMEOUT = 20_000;   // batas tunggu audio pertama
+const VOICE_READY_TIMEOUT = 20_000;
 const VOICE_ATTEMPTS = 2;
+const HEALTH_INTERVAL = 60_000;       // pengecekan koneksi berkala (24/7)
+const PREFETCH_MAX_AGE = 15 * 60_000; // URL hasil prefetch dipakai hanya jika masih segar
+const LOFI_POOL_SIZE = 30;
+const LOFI_POOL_TTL = 6 * 3_600_000;
 
-const LLM_ATTEMPT_TIMEOUT = 75_000;     // batas tiap percobaan llmf
-const LLM_ATTEMPTS = 2;                 // percobaan ulang (llmf merotasi model)
-const LLM_MAX_PARALLEL = 2;             // jaga CPU/RAM HP tetap aman
+const LLM_ATTEMPT_TIMEOUT = 75_000;
+const LLM_ATTEMPTS = 2;
+const LLM_MAX_PARALLEL = 2;
 const LLM_CACHE_TTL = 10 * 60_000;
 
 const COLOR = { brand: 0x5865f2, muted: 0x2b2d31, error: 0xed4245 };
@@ -59,21 +68,17 @@ async function interactiveConfig(existing) {
     console.error('Isi environment variable DISCORD_TOKEN dan CLIENT_ID (opsional GUILD_ID).');
     process.exit(1);
   }
-
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   console.log('\n=== Setup MinoBot ===');
   if (existing) console.log(`(Enter untuk pakai nilai lama, Client ID: ${existing.clientId})`);
-
   const clientId = (await ask(rl, 'Client ID  : ')) || existing?.clientId || '';
   const token = (await ask(rl, 'Token      : ')) || existing?.token || '';
   const guildId = (await ask(rl, 'Guild ID   : ')) || existing?.guildId || '';
   rl.close();
-
   if (!clientId || !token) {
     console.error('Client ID dan Token wajib diisi.');
     process.exit(1);
   }
-
   const cfg = { ...(existing || {}), clientId, token, guildId };
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
   console.log('Konfigurasi disimpan ke config.json\n');
@@ -90,8 +95,6 @@ async function getConfig() {
   if (env.token && env.clientId) {
     return { ...(saved || {}), token: env.token, clientId: env.clientId, guildId: env.guildId || saved?.guildId || '' };
   }
-  // Jalan langsung jika config sudah ada (aman untuk auto-restart).
-  // Gunakan `node bot.js --setup` untuk mengisi ulang.
   if (saved && !process.argv.includes('--setup')) return saved;
   return interactiveConfig(saved);
 }
@@ -104,7 +107,7 @@ const MINO_SYSTEM = `Namamu Mino, asisten yang siap kapanpun di manapun, kepada 
 Jawab dalam bahasa Indonesia yang natural, singkat, dan langsung ke inti (sekitar 3 sampai 6 kalimat) kecuali diminta penjelasan detail. Gunakan Markdown Discord seperlunya.`;
 
 // ─────────────────────────────────────────────────────────────
-// UTIL PROSES
+// UTIL
 // ─────────────────────────────────────────────────────────────
 function runCapture(cmd, args, timeout = 15_000) {
   return new Promise((resolve) => {
@@ -141,11 +144,21 @@ function whichSync(cmd) {
   return false;
 }
 
-// Argumen dasar yt-dlp, diisi saat preflight (JS runtime, cookies, dsb.)
-const YT = { base: ['--no-warnings', '--no-cache-dir'] };
+const lastLine = (t) => String(t || '').trim().split('\n').filter(Boolean).pop() || '-';
+
+function withTimeout(promise, ms, label) {
+  let t;
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label} timeout`)), ms); }),
+  ]).finally(() => clearTimeout(t));
+}
+
+// Argumen dasar yt-dlp, diisi saat preflight (JS runtime, cookies)
+const YT = { base: ['--no-warnings'] };
 const ytArgs = (args) => [...YT.base, ...args];
 
-async function ytdlp(args, timeout = YT_CMD_TIMEOUT) {
+async function ytdlp(args, timeout = RESOLVE_TIMEOUT) {
   const r = await runCapture(YTDLP, ytArgs(args), timeout);
   if (r.code === 0) return r.out.trim();
   if (r.code === -1) throw new Error('yt-dlp tidak ditemukan di sistem ini.');
@@ -156,69 +169,52 @@ async function ytdlp(args, timeout = YT_CMD_TIMEOUT) {
 function explainYtError(text) {
   const t = String(text || '');
   if (/sign in to confirm|not a bot|confirm you.?re not/i.test(t))
-    return 'YouTube meminta verifikasi (IP terdeteksi bot). Coba sumber SoundCloud atau pasang cookies.';
+    return 'YouTube meminta verifikasi (IP terdeteksi bot). Pasang cookies di config.json.';
   if (/requested format is not available|n challenge|nsig|javascript runtime|no supported javascript/i.test(t))
-    return 'Gagal membaca format audio. Perbarui yt-dlp dan pasang JS runtime (lihat log saat start).';
+    return 'Gagal membaca format audio. Perbarui yt-dlp dan pasang JS runtime.';
   if (/private|unavailable|removed|copyright|not available in your country|blocked/i.test(t))
     return 'Video tidak tersedia (privat, dihapus, atau diblokir wilayah).';
   if (/http error 403|forbidden/i.test(t))
     return 'Akses ditolak server (403). Perbarui yt-dlp.';
   if (/timed out|timeout|temporary failure|unable to download|connection/i.test(t))
-    return 'Koneksi lambat atau terputus saat mengambil audio.';
-  const last = t.trim().split('\n').filter(Boolean).pop();
-  return last ? `Gagal mengambil audio: ${last.slice(0, 200)}` : 'Audio tidak dapat diputar.';
+    return 'Koneksi lambat atau terputus.';
+  return `Gagal memutar: ${lastLine(t).slice(0, 200)}`;
 }
 
 // ─────────────────────────────────────────────────────────────
-// PREFLIGHT: cek semua dependensi saat start dan beri petunjuk jelas
+// PREFLIGHT
 // ─────────────────────────────────────────────────────────────
 async function preflight(cfg) {
   const warn = (t) => console.warn(`[!] ${t}`);
   const good = (t) => console.log(`[ok] ${t}`);
 
-  // Node
   const [maj, min] = process.versions.node.split('.').map(Number);
-  if (maj < 22 || (maj === 22 && min < 12)) {
-    warn(`Node ${process.versions.node} terlalu lama. @discordjs/voice terbaru butuh Node 22.12+ (jalankan: pkg upgrade nodejs).`);
-  } else {
-    good(`Node ${process.versions.node}`);
-  }
+  if (maj < 22 || (maj === 22 && min < 12)) warn(`Node ${process.versions.node} terlalu lama, butuh 22.12+.`);
+  else good(`Node ${process.versions.node}`);
 
-  // Voice + DAVE (wajib sejak Discord mengaktifkan enkripsi E2EE di voice)
   try {
     const report = generateDependencyReport();
-    console.log(report);
-    if (!/davey:\s*\d/i.test(report)) {
-      warn('@snazzah/davey tidak terdeteksi. Tanpa ini bot TIDAK bisa tersambung ke voice (timeout).');
-      warn('Perbaiki: npm install @discordjs/voice@latest @snazzah/davey');
-    }
+    if (!/davey:\s*\d/i.test(report)) warn('@snazzah/davey tidak terdeteksi. Voice tidak akan tersambung.');
   } catch {}
 
-  // ffmpeg + libopus
   const enc = await runCapture(FFMPEG, ['-hide_banner', '-encoders']);
-  if (enc.code === -1) warn('ffmpeg tidak ditemukan (pkg install ffmpeg).');
-  else if (!/libopus/.test(enc.out)) warn('ffmpeg tidak punya libopus. Audio tidak bisa di-encode.');
+  if (enc.code === -1) warn('ffmpeg tidak ditemukan.');
+  else if (!/libopus/.test(enc.out)) warn('ffmpeg tanpa libopus. Audio tidak bisa di-encode.');
   else good('ffmpeg + libopus');
 
-  // yt-dlp
   const ver = await runCapture(YTDLP, ['--version']);
   if (ver.code !== 0) {
-    warn('yt-dlp tidak ditemukan (pip install -U "yt-dlp[default]" --break-system-packages).');
+    warn('yt-dlp tidak ditemukan.');
   } else {
     good(`yt-dlp ${ver.out.trim()}`);
     const help = await runCapture(YTDLP, ['--help'], 20_000);
     if (/--js-runtimes/.test(help.out)) {
       YT.base.push('--js-runtimes', 'node');
       good('yt-dlp memakai JS runtime: node');
-      const ejs = await runCapture('python3', ['-c', 'import yt_dlp_ejs']);
-      if (ejs.code === 1) {
-        warn('yt-dlp-ejs belum terpasang (abaikan jika yt-dlp kamu versi biner resmi).');
-        warn('Perbaiki: pip install -U "yt-dlp[default]" --break-system-packages');
-      }
-    } else {
-      warn('yt-dlp versi lama, belum mendukung --js-runtimes. Perbarui: pip install -U "yt-dlp[default]" --break-system-packages');
     }
   }
+
+  good(ytdlCore ? 'jalur cadangan @distube/ytdl-core aktif' : 'jalur cadangan @distube/ytdl-core tidak terpasang (opsional)');
 
   if (cfg.cookies) {
     if (fs.existsSync(cfg.cookies)) {
@@ -229,13 +225,14 @@ async function preflight(cfg) {
     }
   }
 
-  // llmf
   if (whichSync(LLMF)) good('llmf ditemukan');
   else warn('llmf tidak ada di PATH. /minoai tidak akan berfungsi.');
 }
 
 // ─────────────────────────────────────────────────────────────
 // CLIENT & STATE
+// mode: 'lofi' (putar lofi 24/7) | 'silent' (diam di voice) | 'off'
+// want: channel yang harus ditempati bot (dipulihkan otomatis bila putus)
 // ─────────────────────────────────────────────────────────────
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
@@ -255,15 +252,16 @@ function getState(guildId) {
     connection: null,
     connecting: null,
     player,
-    queue: [],
+    mode: 'off',
+    want: null,
     current: null,
     run: null,
     proc: null,
-    ytProc: null,
-    loop: false,
-    mode: 'normal', // 'normal' | 'mino'
+    gen: 0,              // penanda generasi pemutaran, membatalkan resolve yang sudah usang
     failures: 0,
-    idleTimer: null,
+    nextTimer: null,
+    rejoinTimer: null,
+    prefetch: null,
     textChannel: null,
   };
 
@@ -281,169 +279,172 @@ function send(s, embed) {
   if (s.textChannel) s.textChannel.send({ embeds: [embed] }).catch(() => {});
 }
 
-// ─────────────────────────────────────────────────────────────
-// TAMPILAN PESAN
-// ─────────────────────────────────────────────────────────────
 const titled = (author, desc, color = COLOR.brand) =>
   new EmbedBuilder().setColor(color).setAuthor({ name: author }).setDescription(desc);
-
 const ok = (text) => titled('MinoBot', text, COLOR.muted);
 const fail = (text) => titled('Gagal', text, COLOR.error);
 
-const SOURCE_NAME = { youtube: 'YouTube', soundcloud: 'SoundCloud', link: 'Tautan', lofi: 'YouTube' };
-
-function trackEmbed(heading, track, footer) {
-  const e = new EmbedBuilder()
+function trackEmbed(heading, track) {
+  return new EmbedBuilder()
     .setColor(COLOR.brand)
     .setAuthor({ name: heading })
-    .setDescription(`**${track.title}**`)
-    .addFields({ name: 'Sumber', value: SOURCE_NAME[track.source] || 'Tautan', inline: true });
-  if (footer) e.setFooter({ text: footer });
-  return e;
+    .setDescription(`**${track.title}**`);
 }
 
-// ─────────────────────────────────────────────────────────────
-// PENCARIAN MULTI-SUMBER (ekstraktor yt-dlp) + CACHE
-// ─────────────────────────────────────────────────────────────
-const SEARCH_PREFIX = { youtube: 'ytsearch1', soundcloud: 'scsearch1' };
-const searchCache = new Map();
-const SEARCH_CACHE_TTL = 30 * 60_000;
-const SEARCH_CACHE_MAX = 150;
-
-async function searchTrack(query, source = 'auto') {
-  const key = `${source}:${query.toLowerCase()}`;
-  const hit = searchCache.get(key);
-  if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL) return { ...hit.track };
-
-  const order = source === 'auto' ? ['youtube', 'soundcloud'] : [source];
-  let lastErr = '';
-
-  for (const src of order) {
-    let out = '';
-    try {
-      out = await ytdlp([
-        '--flat-playlist',
-        '--print', '%(id)s\t%(url)s\t%(title)s',
-        `${SEARCH_PREFIX[src]}:${query}`,
-      ]);
-    } catch (e) {
-      lastErr = e.message;
-      console.error(`[search:${src}]`, e.message.split('\n').pop());
-      continue;
+// Simpan channel & mode ke disk agar bot bangkit otomatis setelah restart / reboot VPS
+function saveState(guildId) {
+  const s = getState(guildId);
+  try {
+    if (s.want) {
+      fs.writeFileSync(STATE_PATH, JSON.stringify({ guildId, channelId: s.want.channelId, mode: s.mode }));
+    } else {
+      fs.rmSync(STATE_PATH, { force: true });
     }
-
-    const line = out.split('\n').find(Boolean);
-    if (!line) continue;
-
-    const [id, url, title] = line.split('\t');
-    const link = src === 'youtube' ? `https://www.youtube.com/watch?v=${id}` : url;
-    if (!/^https?:\/\//.test(link || '')) continue;
-
-    const track = { url: link, title: title || query, source: src };
-    if (searchCache.size >= SEARCH_CACHE_MAX) searchCache.delete(searchCache.keys().next().value);
-    searchCache.set(key, { track, at: Date.now() });
-    return { ...track };
+  } catch (e) {
+    console.error('[state] gagal menyimpan:', e.message);
   }
-
-  const names = order.map((s) => SOURCE_NAME[s]).join(' lalu ');
-  const reason = lastErr ? ` ${explainYtError(lastErr)}` : '';
-  throw new Error(`Tidak menemukan "${query}" di ${names}.${reason}`);
 }
 
-async function resolveInput(input, source = 'auto') {
-  if (/^https?:\/\//i.test(input)) return { url: input, title: input, source: 'link' };
-  return searchTrack(input, source);
+function restoreState() {
+  try {
+    const d = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+    if (!d.guildId || !d.channelId) return;
+    const s = getState(d.guildId);
+    s.want = { channelId: d.channelId };
+    s.mode = d.mode === 'lofi' ? 'lofi' : 'silent';
+    console.log(`[state] memulihkan mode ${s.mode} di channel ${d.channelId}`);
+    scheduleRejoin(d.guildId, 3_000, 1);
+  } catch {}
+}
+
+// ─────────────────────────────────────────────────────────────
+// LOFI: kumpulan lagu di-cache agar pergantian lagu tidak lambat
+// ─────────────────────────────────────────────────────────────
+let lofiPool = [];
+let lofiPoolAt = 0;
+let lofiLoading = null;
+
+function refreshLofiPool() {
+  if (lofiLoading) return lofiLoading;
+  lofiLoading = (async () => {
+    const out = await ytdlp([
+      '--flat-playlist',
+      '--print', '%(id)s\t%(title)s',
+      `ytsearch${LOFI_POOL_SIZE}:lofi hip hop chill radio 24/7`,
+    ], RESOLVE_TIMEOUT + 15_000);
+    const list = out.split('\n').filter(Boolean).map((l) => {
+      const [id, title] = l.split('\t');
+      return { url: `https://www.youtube.com/watch?v=${id}`, title: title || id, source: 'lofi' };
+    });
+    if (!list.length) throw new Error('Tidak menemukan lofi.');
+    lofiPool = list;
+    lofiPoolAt = Date.now();
+  })().finally(() => { lofiLoading = null; });
+  return lofiLoading;
 }
 
 async function pickLofi() {
-  const out = await ytdlp([
-    '--flat-playlist',
-    '--print', '%(id)s\t%(title)s',
-    'ytsearch15:lofi hip hop chill radio 24/7',
-  ]);
-  const lines = out.split('\n').filter(Boolean);
-  if (!lines.length) throw new Error('Tidak menemukan lofi.');
-  const [id, title] = lines[Math.floor(Math.random() * lines.length)].split('\t');
-  return { url: `https://www.youtube.com/watch?v=${id}`, title: title || id, source: 'lofi' };
+  const stale = Date.now() - lofiPoolAt > LOFI_POOL_TTL;
+  if (!lofiPool.length || stale) {
+    try {
+      await refreshLofiPool();
+    } catch (e) {
+      if (!lofiPool.length) throw e;   // kalau pool lama masih ada, tetap pakai
+    }
+  }
+  const i = Math.floor(Math.random() * lofiPool.length);
+  return lofiPool.splice(i, 1)[0];
+}
+
+// ─────────────────────────────────────────────────────────────
+// RESOLVE URL AUDIO
+// yt-dlp -g hanya mengembalikan URL stream langsung. Data audio dibaca
+// langsung oleh ffmpeg, jadi Node tidak perlu menyalurkan data lewat pipa.
+// ─────────────────────────────────────────────────────────────
+async function resolveAudioUrl(url, fallbackOnly) {
+  const tryYtDlp = !fallbackOnly || !ytdlCore;
+  if (tryYtDlp) {
+    try {
+      const out = await ytdlp(['-f', 'bestaudio/best', '--no-playlist', '-g', url], RESOLVE_TIMEOUT);
+      const line = out.split('\n').map((l) => l.trim()).find((l) => /^https?:\/\//.test(l));
+      if (line) return line;
+    } catch (e) {
+      console.error('[resolve:yt-dlp]', lastLine(e.message));
+    }
+  }
+  if (ytdlCore) {
+    const info = await withTimeout(ytdlCore.getInfo(url), RESOLVE_TIMEOUT, 'ytdl-core');
+    const fmt = ytdlCore.chooseFormat(info.formats, { quality: 'highestaudio', filter: 'audioonly' });
+    if (fmt?.url) return fmt.url;
+  }
+  throw new Error('Gagal mengambil audio dari sumber.');
 }
 
 // ─────────────────────────────────────────────────────────────
 // PLAYBACK
-// ffmpeg meng-encode ke Opus (libopus) dalam kontainer Ogg, jadi tidak ada
-// encoding di JavaScript. Beban CPU ringan dan audio cepat mulai.
+// ffmpeg membaca URL langsung dan meng-encode ke Opus (libopus, ogg).
+// Dengan -reconnect, koneksi HTTP yang putus di tengah akan disambung ulang.
 // ─────────────────────────────────────────────────────────────
 function killProc(s) {
   if (s.run?.watchdog) clearTimeout(s.run.watchdog);
-  for (const p of [s.proc, s.ytProc]) {
-    if (p && !p.killed) {
-      try { p.kill('SIGKILL'); } catch {}
-    }
+  if (s.proc && !s.proc.killed) {
+    try { s.proc.kill('SIGKILL'); } catch {}
   }
   s.proc = null;
-  s.ytProc = null;
 }
 
-function startTrack(guildId, track) {
+function stopPlayback(guildId) {
   const s = getState(guildId);
-  clearTimeout(s.idleTimer);
+  s.gen++;
+  clearTimeout(s.nextTimer);
+  s.nextTimer = null;
+  s.prefetch = null;
+  s.current = null;
+  s.run = null;
   killProc(s);
+  s.player.stop(true);
+}
+
+function startStream(guildId, track, url, fallbackUsed) {
+  const s = getState(guildId);
+  killProc(s);
+
+  const run = { gotAudio: false, err: '', watchdog: null, fallbackUsed };
+  s.run = run;
   s.current = track;
 
-  const run = { gotAudio: false, skipped: false, err: '', watchdog: null };
-  s.run = run;
-
-  const ytProc = spawn(YTDLP, ytArgs([
-    '-f', 'bestaudio/best',
-    '--no-playlist',
-    '--quiet',
-    '--retries', '3',
-    '--socket-timeout', '15',
-    '-o', '-',
-    track.url,
-  ]), { stdio: ['ignore', 'pipe', 'pipe'] });
-
   const ff = spawn(FFMPEG, [
-    '-hide_banner', '-loglevel', 'error',
-    '-threads', '1',
+    '-hide_banner', '-loglevel', 'error', '-threads', '1',
+    '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
     '-probesize', '32k', '-analyzeduration', '0',
-    '-i', 'pipe:0',
-    '-vn',
-    '-c:a', 'libopus', '-b:a', '96k', '-application', 'audio',
+    '-i', url,
+    '-vn', '-c:a', 'libopus', '-b:a', '96k', '-application', 'audio',
     '-ar', '48000', '-ac', '2',
     '-f', 'ogg', '-flush_packets', '1',
     'pipe:1',
-  ], { stdio: ['pipe', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
-  ytProc.stdout.pipe(ff.stdin);
-  ytProc.stdout.on('error', () => {});
-  ff.stdin.on('error', () => {});
-  ff.stdout.on('error', () => {});
-
-  // Penanda audio sudah mengalir (tidak mengganggu pipe ke ffmpeg).
-  ytProc.stdout.on('data', () => {
-    if (!run.gotAudio) {
-      run.gotAudio = true;
-      s.failures = 0;
-      clearTimeout(run.watchdog);
-    }
+  // Penanda audio pertama. Transform ikut mengalirkan data ke player, tanpa mengganggu.
+  const tap = new Transform({
+    transform(chunk, _enc, cb) {
+      if (!run.gotAudio) {
+        run.gotAudio = true;
+        s.failures = 0;
+        clearTimeout(run.watchdog);
+      }
+      cb(null, chunk);
+    },
   });
 
-  ytProc.stderr.on('data', (d) => {
+  ff.stdout.on('error', () => {});
+  tap.on('error', () => {});
+  ff.stdout.pipe(tap);
+
+  ff.stderr.on('data', (d) => {
     run.err = (run.err + d.toString()).slice(-1500);
   });
-  ff.stderr.on('data', (d) => {
-    const t = d.toString().trim();
-    if (t) console.error('[ffmpeg]', t);
-  });
+  ff.on('error', (e) => { run.err += `\nffmpeg gagal dijalankan: ${e.message}`; });
 
-  ytProc.on('error', (e) => {
-    run.err += `\nyt-dlp gagal dijalankan: ${e.message}`;
-  });
-  ff.on('error', (e) => {
-    run.err += `\nffmpeg gagal dijalankan: ${e.message}`;
-  });
-
-  // Jika audio pertama tidak datang dalam batas waktu, hentikan dan laporkan.
   run.watchdog = setTimeout(() => {
     if (!run.gotAudio && s.run === run) {
       run.err += '\nTimed out menunggu audio pertama.';
@@ -452,20 +453,85 @@ function startTrack(guildId, track) {
   }, FIRST_AUDIO_TIMEOUT);
 
   s.proc = ff;
-  s.ytProc = ytProc;
+  s.player.play(createAudioResource(tap, { inputType: StreamType.OggOpus }));
 
-  s.player.play(createAudioResource(ff.stdout, { inputType: StreamType.OggOpus }));
+  if (s.mode === 'lofi') send(s, trackEmbed('Lofi 24/7', track));
 }
 
-function scheduleIdleLeave(guildId) {
+async function playTrack(guildId, track, opts = {}) {
   const s = getState(guildId);
-  clearTimeout(s.idleTimer);
-  s.idleTimer = setTimeout(() => {
-    if (!s.current && s.connection) {
-      send(s, ok('Bot keluar dari voice karena tidak ada aktivitas.'));
-      stopAll(guildId);
+  const gen = ++s.gen;
+  s.current = track;
+
+  let url;
+  try {
+    url = opts.url || await resolveAudioUrl(track.url, !!opts.fallback);
+  } catch (e) {
+    if (gen !== s.gen) return;
+    return handleFailure(guildId, track, e.message, !!opts.fallback);
+  }
+  if (gen !== s.gen) return;
+  startStream(guildId, track, url, !!opts.fallback);
+}
+
+function handleFailure(guildId, track, errText, fallbackUsed) {
+  const s = getState(guildId);
+  s.failures++;
+  s.current = null;
+  s.run = null;
+  console.error('[play] gagal:', track.url, '|', lastLine(errText));
+
+  // Sebelum menyerah, coba sekali lagi lewat jalur cadangan
+  if (!fallbackUsed) return playTrack(guildId, track, { fallback: true });
+
+  if (s.mode === 'lofi') {
+    if (s.failures === 1 || s.failures % 5 === 0) {
+      send(s, fail(`**${track.title}** gagal diputar, lanjut ke lagu berikutnya.\n${explainYtError(errText)}`));
     }
-  }, IDLE_LEAVE_MS);
+    continueLofi(guildId, s.failures >= 3 ? 60_000 : 5_000);
+  } else {
+    send(s, fail(`**${track.title}** gagal diputar.\n${explainYtError(errText)}`));
+  }
+}
+
+function prefetchNext(guildId) {
+  const s = getState(guildId);
+  if (s.mode !== 'lofi' || s.prefetch) return;
+  s.prefetch = (async () => {
+    const track = await pickLofi();
+    const url = await resolveAudioUrl(track.url, false);
+    return { track, url, at: Date.now() };
+  })().catch((e) => {
+    console.error('[prefetch]', e.message);
+    return null;
+  });
+}
+
+function continueLofi(guildId, delay = 0) {
+  const s = getState(guildId);
+  if (s.mode !== 'lofi' || !s.connection) return;
+  clearTimeout(s.nextTimer);
+  s.nextTimer = setTimeout(async () => {
+    s.nextTimer = null;
+    if (s.mode !== 'lofi' || !s.connection || s.current) return;
+    try {
+      let next = null;
+      if (s.prefetch) {
+        next = await s.prefetch;
+        s.prefetch = null;
+      }
+      const fresh = next && Date.now() - next.at < PREFETCH_MAX_AGE;
+      const track = fresh ? next.track : await pickLofi();
+      const url = fresh ? next.url : null;
+      if (s.mode !== 'lofi' || s.current) return;
+      await playTrack(guildId, track, { url });
+      prefetchNext(guildId);
+    } catch (e) {
+      console.error('[lofi]', e.message);
+      s.failures++;
+      continueLofi(guildId, 15_000);
+    }
+  }, delay);
 }
 
 async function onTrackEnd(guildId) {
@@ -473,82 +539,26 @@ async function onTrackEnd(guildId) {
   if (!s.current) return;
 
   const run = s.run;
-  const failed = !!run && !run.gotAudio && !run.skipped;
-
-  try {
-    if (failed) {
-      s.failures++;
-      s.loop = false; // cegah loop tanpa akhir pada lagu yang gagal
-      const reason = explainYtError(run.err);
-      console.error('[play] gagal:', s.current.url, '|', (run.err.trim().split('\n').pop() || '-'));
-      send(s, fail(`**${s.current.title}**\n${reason}`));
-    } else if (s.loop) {
-      return startTrack(guildId, s.current);
-    }
-
-    if (s.queue.length) {
-      const next = s.queue.shift();
-      send(s, trackEmbed('Sedang diputar', next, `Antrian tersisa: ${s.queue.length}`));
-      return startTrack(guildId, next);
-    }
-
-    if (s.mode === 'mino') {
-      if (s.failures >= 3) {
-        s.mode = 'normal';
-        send(s, fail('Mode lofi dihentikan karena beberapa lagu berturut-turut gagal diputar.'));
-      } else {
-        const next = await pickLofi();
-        if (!s.current) return; // dihentikan saat mencari
-        send(s, trackEmbed('Lofi 24/7', next));
-        return startTrack(guildId, next);
-      }
-    }
-  } catch (e) {
-    console.error('[onTrackEnd]', e.message);
-    send(s, fail(`Gagal melanjutkan lagu berikutnya. ${e.message}`));
-  }
-
-  killProc(s);
+  const track = s.current;
   s.current = null;
   s.run = null;
-  scheduleIdleLeave(guildId);
-}
+  killProc(s);
 
-function resetPlayback(guildId) {
-  const s = getState(guildId);
-  clearTimeout(s.idleTimer);
-  s.queue = [];
-  s.loop = false;
-  s.mode = 'normal';
+  if (run && !run.gotAudio) {
+    return handleFailure(guildId, track, run.err, run.fallbackUsed);
+  }
   s.failures = 0;
-  s.current = null;
-  killProc(s);
-  s.run = null;
-  s.player.stop(true);
-}
-
-function stopAll(guildId) {
-  const s = getState(guildId);
-  resetPlayback(guildId);
-  const conn = s.connection;
-  s.connection = null;
-  if (conn) {
-    try { conn.destroy(); } catch {}
-  }
+  if (s.mode === 'lofi') continueLofi(guildId, 0);
 }
 
 // ─────────────────────────────────────────────────────────────
-// VOICE CONNECTION (dengan log status, retry, dan pengecekan izin)
+// VOICE CONNECTION
 // ─────────────────────────────────────────────────────────────
 function watchConnection(conn, s, guildId) {
   conn.on('stateChange', (oldS, newS) => {
     console.log(`[voice] ${oldS.status} -> ${newS.status}`);
-    if (newS.status === VoiceConnectionStatus.Disconnected) {
-      const code = newS.closeCode;
-      console.log('[voice] alasan putus:', newS.reason, code ?? '');
-      if (code === 4017) {
-        console.error('[voice] Kode 4017: klien tidak mendukung DAVE. Pasang @snazzah/davey dan perbarui @discordjs/voice.');
-      }
+    if (newS.status === VoiceConnectionStatus.Disconnected && newS.closeCode === 4017) {
+      console.error('[voice] Kode 4017: klien tidak mendukung DAVE. Pasang @snazzah/davey.');
     }
   });
 
@@ -571,14 +581,14 @@ function watchConnection(conn, s, guildId) {
   });
 
   conn.on(VoiceConnectionStatus.Destroyed, () => {
-    if (s.connection === conn) {
-      s.connection = null;
-      resetPlayback(guildId);
-    }
+    if (s.connection !== conn) return;   // destroy yang disengaja, abaikan
+    s.connection = null;
+    stopPlayback(guildId);
+    if (s.want) scheduleRejoin(guildId, 5_000, 1);   // putus tak terduga: sambung lagi
   });
 }
 
-async function joinWithRetry(interaction, vc, s) {
+async function joinWithRetry(vc, s) {
   if (s.connection) {
     const old = s.connection;
     s.connection = null;
@@ -589,7 +599,7 @@ async function joinWithRetry(interaction, vc, s) {
     const conn = joinVoiceChannel({
       channelId: vc.id,
       guildId: vc.guild.id,
-      adapterCreator: interaction.guild.voiceAdapterCreator,
+      adapterCreator: vc.guild.voiceAdapterCreator,
       selfDeaf: true,
     });
     watchConnection(conn, s, vc.guild.id);
@@ -598,26 +608,54 @@ async function joinWithRetry(interaction, vc, s) {
     try {
       await entersState(conn, VoiceConnectionStatus.Ready, VOICE_READY_TIMEOUT);
       conn.subscribe(s.player);
-      scheduleIdleLeave(vc.guild.id);
-      return;
+      return conn;
     } catch {
-      console.error(`[voice] gagal konek (percobaan ${attempt}/${VOICE_ATTEMPTS}), status terakhir: ${conn.state.status}`);
+      console.error(`[voice] gagal konek (percobaan ${attempt}/${VOICE_ATTEMPTS}), status: ${conn.state.status}`);
       if (s.connection === conn) s.connection = null;
       try { conn.destroy(); } catch {}
     }
   }
-
-  console.error('[voice] Tidak bisa tersambung. Penyebab tersering: @snazzah/davey belum terpasang');
-  console.error('[voice] atau @discordjs/voice terlalu lama. Jalankan: npm install @discordjs/voice@latest @snazzah/davey');
   throw new Error('Gagal terhubung ke voice channel. Coba lagi sebentar lagi.');
 }
 
-async function connectTo(interaction) {
-  const vc = interaction.member?.voice?.channel;
+async function joinChannel(vc, s) {
+  if (s.connecting) await s.connecting.catch(() => {});
+  const cur = s.connection;
+  if (cur && cur.state.status === VoiceConnectionStatus.Ready && cur.joinConfig.channelId === vc.id) return cur;
+  s.connecting = joinWithRetry(vc, s).finally(() => { s.connecting = null; });
+  return s.connecting;
+}
+
+function scheduleRejoin(guildId, delay = 5_000, attempt = 1) {
+  const s = getState(guildId);
+  if (!s.want || s.connection || s.rejoinTimer) return;
+  s.rejoinTimer = setTimeout(async () => {
+    s.rejoinTimer = null;
+    if (!s.want || s.connection) return;
+    try {
+      const guild = client.guilds.cache.get(guildId) || (await client.guilds.fetch(guildId));
+      const channel = guild.channels.cache.get(s.want.channelId) || (await guild.channels.fetch(s.want.channelId));
+      if (!channel || !channel.isVoiceBased()) throw new Error('voice channel tidak ditemukan');
+      await joinChannel(channel, s);
+      console.log(`[voice] tersambung ulang ke ${channel.name}`);
+      if (s.mode === 'lofi') continueLofi(guildId, 0);
+    } catch (e) {
+      console.error(`[voice] rejoin gagal (percobaan ${attempt}): ${e.message}`);
+      scheduleRejoin(guildId, Math.min(60_000, 5_000 * 2 ** Math.min(attempt, 4)), attempt + 1);
+    }
+  }, delay);
+}
+
+// Bot sudah di voice → tidak pindah. Belum → masuk ke voice pemanggil.
+async function ensureVoice(i, s) {
+  if (s.connecting) await s.connecting.catch(() => {});
+  if (s.connection) return s.connection.joinConfig.channelId;
+
+  const vc = i.member?.voice?.channel;
   if (!vc) throw new Error('Kamu harus masuk voice channel dulu.');
 
-  const me = interaction.guild.members.me;
-  const perms = vc.permissionsFor(me);
+  const me = i.guild.members.me;
+  const perms = me ? vc.permissionsFor(me) : null;
   if (!perms || !perms.has(PermissionFlagsBits.Connect) || !perms.has(PermissionFlagsBits.Speak)) {
     throw new Error('Bot tidak punya izin Connect atau Speak di voice channel itu.');
   }
@@ -625,20 +663,23 @@ async function connectTo(interaction) {
     throw new Error('Voice channel sudah penuh.');
   }
 
-  const s = getState(interaction.guildId);
+  await joinChannel(vc, s);
+  return vc.id;
+}
 
-  // Jika ada koneksi yang sedang berlangsung (perintah beruntun), tunggu dulu.
-  if (s.connecting) await s.connecting.catch(() => {});
-
-  const cur = s.connection;
-  if (
-    cur &&
-    cur.state.status === VoiceConnectionStatus.Ready &&
-    cur.joinConfig.channelId === vc.id
-  ) return;
-
-  s.connecting = joinWithRetry(interaction, vc, s).finally(() => { s.connecting = null; });
-  return s.connecting;
+function leaveVoice(guildId) {
+  const s = getState(guildId);
+  s.want = null;
+  s.mode = 'off';
+  clearTimeout(s.rejoinTimer);
+  s.rejoinTimer = null;
+  stopPlayback(guildId);
+  const conn = s.connection;
+  s.connection = null;
+  if (conn) {
+    try { conn.destroy(); } catch {}
+  }
+  saveState(guildId);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -659,7 +700,7 @@ async function llmAcquire() {
 
 function llmRelease() {
   const next = llmWaiters.shift();
-  if (next) next(); // slot langsung diserahkan ke antrean berikutnya
+  if (next) next();
   else llmActive--;
 }
 
@@ -674,8 +715,6 @@ function runLlmfOnce(prompt, onPartial) {
     let errText = '';
     let timer = null;
 
-    // Timeout berbasis kehilangan aktivitas: jika llmf terus mengeluarkan
-    // output, waktu diperpanjang.
     const arm = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
@@ -751,7 +790,6 @@ function minoEmbed(text, footer, color = COLOR.brand) {
   return e;
 }
 
-// Pecah jawaban panjang, utamakan batas baris agar markdown tidak rusak.
 function chunk(text, size = 3900) {
   const parts = [];
   let rest = text;
@@ -765,8 +803,6 @@ function chunk(text, size = 3900) {
   return parts;
 }
 
-// Indikator berpikir yang bergerak. Jika llmf mengeluarkan output bertahap,
-// teksnya langsung tampil. Mengembalikan state dan fungsi stop.
 function startThinking(i) {
   const st = { startedAt: Date.now(), attempt: 1, queued: false, partial: '' };
   let tick = 0;
@@ -804,243 +840,71 @@ function startThinking(i) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// MENU MINOBOT
+// SLASH COMMANDS (hanya 4)
 // ─────────────────────────────────────────────────────────────
-const MENU_TEXT = [
-  '# MinoBot',
-  '┃ Asisten dan media ringan untuk **InoStudios**',
-  '',
-  'Halo, saya **MinoBot**, asisten server ini. Saya membantu urusan musik dan tanya jawab harian dengan respons yang cepat dan ringan.',
-  '',
-  '**Keunggulan**',
-  '',
-  '> **Ringan**, tidak membebani server.',
-  '> **Fungsional**, musik dari YouTube dan SoundCloud serta asisten AI.',
-  '> **Fokus**, dibuat khusus untuk member InoStudios.',
-  '',
-  'Pilih menu di bawah untuk mulai.',
-].join('\n');
-
-const MENU_PAGES = {
-  music: {
-    title: 'Musik',
-    body: [
-      '`/play query` putar dari YouTube atau SoundCloud, bisa juga pakai tautan langsung.',
-      '`/play query sumber:SoundCloud` pilih sumber pencarian.',
-      '`/p247 query` ulangi satu lagu terus-menerus.',
-    ].join('\n'),
-  },
-  lofi: {
-    title: 'Lofi 24/7',
-    body: [
-      '`/mino` memutar lofi tanpa henti.',
-      '`/minos` menghentikan mode lofi dan keluar dari voice.',
-    ].join('\n'),
-  },
-  ai: {
-    title: 'Mino AI',
-    body: [
-      '`/minoai question:` tanyakan apa saja kepada Mino.',
-      'Bisa dipakai di channel mana pun di server ini.',
-    ].join('\n'),
-  },
-  queue: {
-    title: 'Antrian',
-    body: [
-      '`/queue` lihat daftar antrian lagu.',
-      '`/nowplaying` lihat lagu yang sedang diputar.',
-    ].join('\n'),
-  },
-  control: {
-    title: 'Kontrol',
-    body: [
-      '`/skip` lewati lagu saat ini.',
-      '`/loop` ulangi lagu saat ini.',
-      '`/stop` hentikan musik dan keluar dari voice.',
-    ].join('\n'),
-  },
-};
-
-function menuRow() {
-  const btn = (key, label, style) =>
-    new ButtonBuilder().setCustomId(`menu:${key}`).setLabel(label).setStyle(style);
-  return new ActionRowBuilder().addComponents(
-    btn('music', 'Musik', ButtonStyle.Primary),
-    btn('lofi', 'Lofi 24/7', ButtonStyle.Secondary),
-    btn('ai', 'Mino AI', ButtonStyle.Secondary),
-    btn('queue', 'Antrian', ButtonStyle.Secondary),
-    btn('control', 'Kontrol', ButtonStyle.Secondary),
-  );
-}
-
-async function handleMenuButton(i) {
-  if (!i.customId.startsWith('menu:')) return;
-  const page = MENU_PAGES[i.customId.slice(5)];
-  if (!page) return;
-  await i.reply({
-    embeds: [titled(page.title, page.body)],
-    flags: MessageFlags.Ephemeral,
-  }).catch(() => {});
-}
-
-// ─────────────────────────────────────────────────────────────
-// SLASH COMMANDS
-// ─────────────────────────────────────────────────────────────
-const sourceOption = (o) =>
-  o.setName('sumber')
-    .setDescription('Sumber pencarian (default: otomatis)')
-    .setRequired(false)
-    .addChoices(
-      { name: 'Otomatis (YouTube lalu SoundCloud)', value: 'auto' },
-      { name: 'YouTube', value: 'youtube' },
-      { name: 'SoundCloud', value: 'soundcloud' },
-    );
-
 const commands = [
   new SlashCommandBuilder()
-    .setName('play')
-    .setDescription('Putar lagu dari judul, tautan YouTube, atau tautan lain')
-    .addStringOption((o) => o.setName('query').setDescription('Judul lagu atau tautan').setRequired(true))
-    .addStringOption(sourceOption),
-  new SlashCommandBuilder().setName('skip').setDescription('Lewati lagu saat ini'),
-  new SlashCommandBuilder().setName('queue').setDescription('Lihat antrian lagu'),
-  new SlashCommandBuilder().setName('nowplaying').setDescription('Lagu yang sedang diputar'),
-  new SlashCommandBuilder().setName('stop').setDescription('Hentikan musik dan keluar dari voice'),
-  new SlashCommandBuilder().setName('loop').setDescription('Aktifkan atau matikan loop'),
+    .setName('mino')
+    .setDescription('Putar lofi 24/7 di voice (tidak memindahkan bot dari voice yang sudah ada)'),
   new SlashCommandBuilder()
-    .setName('p247')
-    .setDescription('Ulangi satu lagu terus-menerus (24/7)')
-    .addStringOption((o) => o.setName('query').setDescription('Judul lagu atau tautan').setRequired(true))
-    .addStringOption(sourceOption),
-  new SlashCommandBuilder().setName('mino').setDescription('Radio lofi otomatis 24/7'),
-  new SlashCommandBuilder().setName('minos').setDescription('Matikan mode lofi dan keluar dari voice'),
+    .setName('minof')
+    .setDescription('Bot masuk voice dan diam saja, tanpa musik, tetap 24/7'),
+  new SlashCommandBuilder()
+    .setName('minos')
+    .setDescription('Hentikan mode dan keluar dari voice'),
   new SlashCommandBuilder()
     .setName('minoai')
     .setDescription('Tanya Mino, asisten AI')
     .addStringOption((o) =>
       o.setName('question').setDescription('Pertanyaanmu untuk Mino').setRequired(true).setMaxLength(1000)
     ),
-  new SlashCommandBuilder().setName('minobot').setDescription('Tampilkan menu MinoBot'),
 ].map((c) => c.toJSON());
 
 // ─────────────────────────────────────────────────────────────
 // HANDLER
 // ─────────────────────────────────────────────────────────────
 client.on(Events.InteractionCreate, async (i) => {
-  if (i.isButton()) return handleMenuButton(i);
   if (!i.isChatInputCommand() || !i.guildId) return;
 
-  const s = getState(i.guildId);
+  const gid = i.guildId;
+  const s = getState(gid);
   s.textChannel = i.channel;
 
   try {
     await i.deferReply();
 
     switch (i.commandName) {
-      case 'play': {
-        const input = i.options.getString('query', true);
-        const source = i.options.getString('sumber') || 'auto';
-        // Pencarian dan koneksi voice berjalan bersamaan agar lebih cepat.
-        const [track] = await Promise.all([resolveInput(input, source), connectTo(i)]);
-
-        if (!s.current) {
-          startTrack(i.guildId, track);
-          await i.editReply({ embeds: [trackEmbed('Memutar', track)] });
-        } else {
-          s.queue.push(track);
-          await i.editReply({ embeds: [
-            titled('Ditambahkan ke antrian', `**${track.title}**`)
-              .setFooter({ text: `Posisi #${s.queue.length} · ${SOURCE_NAME[track.source]}` }),
-          ] });
-        }
-        break;
-      }
-
-      case 'skip': {
-        if (!s.current) {
-          await i.editReply({ embeds: [fail('Tidak ada lagu yang diputar.')] });
-          break;
-        }
-        s.loop = false;
-        if (s.run) s.run.skipped = true;
-        s.player.stop();
-        await i.editReply({ embeds: [ok('Lagu dilewati.')] });
-        break;
-      }
-
-      case 'queue': {
-        if (!s.queue.length) {
-          await i.editReply({ embeds: [ok('Antrian kosong.')] });
-          break;
-        }
-        const list = s.queue.slice(0, 10).map((t, n) => `${n + 1}. ${t.title}`).join('\n');
-        await i.editReply({ embeds: [titled('Antrian', list)
-          .setFooter({ text: `Total ${s.queue.length} lagu` })] });
-        break;
-      }
-
-      case 'nowplaying': {
-        if (!s.current) {
-          await i.editReply({ embeds: [ok('Tidak ada lagu yang diputar.')] });
-          break;
-        }
-        await i.editReply({ embeds: [trackEmbed('Sedang diputar', s.current)
-          .addFields(
-            { name: 'Loop', value: s.loop ? 'Aktif' : 'Mati', inline: true },
-            { name: 'Mode', value: s.mode === 'mino' ? 'Lofi 24/7' : 'Normal', inline: true },
-          )] });
-        break;
-      }
-
-      case 'p247': {
-        const input = i.options.getString('query', true);
-        const source = i.options.getString('sumber') || 'auto';
-        const [track] = await Promise.all([resolveInput(input, source), connectTo(i)]);
-        s.queue = [];
-        s.mode = 'normal';
-        s.failures = 0;
-        s.loop = true;
-        startTrack(i.guildId, track);
-        await i.editReply({ embeds: [trackEmbed('Loop 24/7', track)] });
-        break;
-      }
-
       case 'mino': {
-        const needTrack = !s.current;
-        const [track] = await Promise.all([
-          needTrack ? pickLofi() : Promise.resolve(null),
-          connectTo(i),
-        ]);
-        s.mode = 'mino';
+        const channelId = await ensureVoice(i, s);
+        const alreadyOn = s.mode === 'lofi' && !!s.current;
+        s.want = { channelId };
+        s.mode = 'lofi';
         s.failures = 0;
-        s.loop = false;
-        if (track) {
-          startTrack(i.guildId, track);
-          await i.editReply({ embeds: [trackEmbed('Lofi 24/7', track)] });
-        } else {
-          await i.editReply({ embeds: [ok('Mode lofi aktif. Dilanjutkan setelah antrian habis.')] });
-        }
-        break;
-      }
-
-      case 'loop': {
-        if (!s.current) {
-          await i.editReply({ embeds: [ok('Tidak ada lagu yang diputar.')] });
-          break;
-        }
-        s.loop = !s.loop;
-        await i.editReply({ embeds: [ok(s.loop ? 'Loop diaktifkan.' : 'Loop dinonaktifkan.')] });
-        break;
-      }
-
-      case 'stop':
-      case 'minos': {
-        stopAll(i.guildId);
+        saveState(gid);
+        if (!alreadyOn) continueLofi(gid, 0);
         await i.editReply({ embeds: [ok(
-          i.commandName === 'stop'
-            ? 'Musik dihentikan dan bot keluar dari voice.'
-            : 'Mode lofi dimatikan dan bot keluar dari voice.'
+          alreadyOn
+            ? `Lofi 24/7 sudah aktif di <#${channelId}>.`
+            : `Lofi 24/7 aktif di <#${channelId}>. Bot tidak akan keluar sendiri.`
         )] });
+        break;
+      }
+
+      case 'minof': {
+        const channelId = await ensureVoice(i, s);
+        s.want = { channelId };
+        s.mode = 'silent';
+        stopPlayback(gid);
+        saveState(gid);
+        await i.editReply({ embeds: [ok(
+          `Bot diam di <#${channelId}>. Tidak memutar apa pun dan tidak akan keluar sendiri.`
+        )] });
+        break;
+      }
+
+      case 'minos': {
+        leaveVoice(gid);
+        await i.editReply({ embeds: [ok('Mode dimatikan dan bot keluar dari voice.')] });
         break;
       }
 
@@ -1070,11 +934,6 @@ client.on(Events.InteractionCreate, async (i) => {
         }
         break;
       }
-
-      case 'minobot': {
-        await i.editReply({ content: MENU_TEXT, components: [menuRow()] });
-        break;
-      }
     }
   } catch (err) {
     const msg = err?.message || 'Terjadi kesalahan.';
@@ -1085,7 +944,7 @@ client.on(Events.InteractionCreate, async (i) => {
 });
 
 // ─────────────────────────────────────────────────────────────
-// READY, SHUTDOWN & LOGIN
+// READY, HEALTH CHECK, SHUTDOWN & LOGIN
 // ─────────────────────────────────────────────────────────────
 let CFG;
 
@@ -1095,17 +954,38 @@ client.once(Events.ClientReady, async (c) => {
     const route = CFG.guildId
       ? Routes.applicationGuildCommands(CFG.clientId, CFG.guildId)
       : Routes.applicationCommands(CFG.clientId);
+    // PUT menggantikan seluruh daftar, jadi command lama (play, skip, dst.) otomatis hilang
     await rest.put(route, { body: commands });
-    console.log('Slash command sudah didaftarkan.');
+    console.log('Slash command sudah didaftarkan (4 command).');
   } catch (e) {
     console.error('Gagal mendaftarkan slash command:', e.message);
   }
 
-  c.user.setActivity('musik 24/7', { type: ActivityType.Listening });
+  c.user.setActivity('Lofi 24/7', { type: ActivityType.Listening });
   console.log(`Login sebagai ${c.user.tag}`);
+
+  refreshLofiPool()
+    .then(() => console.log(`[lofi] ${lofiPool.length} lagu siap`))
+    .catch((e) => console.error('[lofi]', e.message));
+
+  restoreState();
 });
 
 client.on('error', (e) => console.error('[client]', e.message));
+
+// Pengecekan berkala: bangkitkan koneksi yang diam-diam mati dan lanjutkan lofi bila macet
+setInterval(() => {
+  for (const [gid, s] of states) {
+    if (!s.want) continue;
+    const c = s.connection;
+    if (c && c.state.status === VoiceConnectionStatus.Destroyed) s.connection = null;
+    if (!s.connection && !s.rejoinTimer && !s.connecting) {
+      scheduleRejoin(gid, 0, 1);
+    } else if (s.connection && s.mode === 'lofi' && !s.current && !s.nextTimer && !s.connecting) {
+      continueLofi(gid, 0);
+    }
+  }
+}, HEALTH_INTERVAL);
 
 process.on('unhandledRejection', (e) => {
   if (e?.code === 'ABORT_ERR') return;
@@ -1115,10 +995,20 @@ process.on('uncaughtException', (e) => {
   console.error('Uncaught:', e?.message || e);
 });
 
+// Saat restart/shutdown: putuskan koneksi tanpa menghapus state, supaya bot bangkit lagi
 function shutdown() {
   console.log('\nMenutup bot...');
-  for (const guildId of states.keys()) {
-    try { stopAll(guildId); } catch {}
+  for (const [, s] of states) {
+    try {
+      s.gen++;
+      clearTimeout(s.nextTimer);
+      clearTimeout(s.rejoinTimer);
+      killProc(s);
+      s.player.stop(true);
+      const conn = s.connection;
+      s.connection = null;
+      if (conn) conn.destroy();
+    } catch {}
   }
   client.destroy();
   process.exit(0);
